@@ -24,17 +24,21 @@ const PUMP_WS_URL = 'wss://pumpportal.fun/api/data';
 const SOL_MINT = 'So11111111111111111111111111111111111111112';
 const JUPITER_PRICE_V2_BASE_URL = 'https://api.jup.ag/price/v2';
 const JUPITER_PRICE_V3_BASE_URL = 'https://api.jup.ag/price/v3';
+const DEXSCREENER_TOKENS_URL = 'https://api.dexscreener.com/latest/dex/tokens';
 const RUGCHECK_BASE_URL = 'https://api.rugcheck.xyz/v1/tokens';
 
 // Gate 1 & Scoring Thresholds
-const GATE1_MAX_AGE_SECONDS = 60;                 // Age <= 60s from launch or migration
+const GATE1_MAX_AGE_SECONDS = 60;                 // True token age <= 60s
 const GATE1_SUB_TTL_SECONDS = 65;                 // Unsubscribe from Chainstack WSS after 65s
 const GATE1_MIN_MC_USD = 60000;                   // MC > $60,000
+const MAX_VALID_MC_USD = 10_000_000;              // Sanity cap: reject any MC > $10,000,000
 const MIN_ALPHA_SCORE = 75;                       // Minimum Alpha Score to alert
 const MIN_LP_LOCKED_PCT = 90;                     // Minimum LP lock/burn for migrated pools
 const POST_ALERT_COOLDOWN_MS = 10 * 60 * 1000;    // 10-minute cooldown after sending alert
 
-// Pump.fun Curve Constants
+// Pump.fun Tokenomics & Curve Constants
+const PUMP_TOTAL_SUPPLY = 1_000_000_000;          // 1B tokens
+const PUMP_TOKEN_DECIMALS = 6;                    // 1,000,000 raw units per token
 const PUMP_INITIAL_VIRTUAL_SOL = 30;
 const PUMP_GRADUATION_SOL_RAISED = 85;
 
@@ -212,6 +216,20 @@ function formatElapsedTime(alertTime) {
   }
 }
 
+function isPlaceholderTokenName(name, symbol) {
+  const n = String(name || '').trim().toLowerCase();
+  const s = String(symbol || '').trim().toLowerCase();
+  return (
+    !n ||
+    n === 'unknown' ||
+    n === 'unknown token' ||
+    n === 'migrated token' ||
+    !s ||
+    s === 'unknown' ||
+    s === 'migrated'
+  );
+}
+
 function sendPumpWsPayload(payload) {
   try {
     if (pumpWs && pumpWs.readyState === WebSocket.OPEN) {
@@ -345,7 +363,7 @@ function activateCooldown() {
 }
 
 // ==========================================
-// 4. Free Jupiter Price API (SOL & Batch Token Prices)
+// 4. Free Jupiter & DexScreener Price / Metadata APIs
 // ==========================================
 async function getSolPriceUsd() {
   try {
@@ -440,6 +458,33 @@ async function fetchBatchTokenPricesUsd(mints) {
     console.error('⚠️ Error in fetchBatchTokenPricesUsd:', err.message);
   }
   return priceMap;
+}
+
+async function fetchDexScreenerTokenInfo(mint) {
+  try {
+    const res = await axios.get(`${DEXSCREENER_TOKENS_URL}/${mint}`, {
+      headers: { Accept: 'application/json' },
+      timeout: 6000,
+    });
+
+    const pairs = res?.data?.pairs;
+    if (!Array.isArray(pairs) || pairs.length === 0) return null;
+
+    const solPairs = pairs.filter((p) => String(p?.chainId || '').toLowerCase() === 'solana');
+    if (solPairs.length === 0) return null;
+
+    solPairs.sort((a, b) => (Number(b?.liquidity?.usd) || 0) - (Number(a?.liquidity?.usd) || 0));
+    const best = solPairs[0];
+
+    return {
+      name: best?.baseToken?.name || null,
+      symbol: best?.baseToken?.symbol || null,
+      marketCapUsd: Number(best?.marketCap) || Number(best?.fdv) || 0,
+      priceUsd: Number(best?.priceUsd) || 0,
+    };
+  } catch (err) {
+    return null;
+  }
 }
 
 // ==========================================
@@ -561,7 +606,7 @@ function chainstackRpcCall(method, params) {
 }
 
 // ==========================================
-// 6. Zero-RPC Live Event Decoder (Pump.fun, PumpSwap, Raydium)
+// 6. Zero-RPC Live Event Decoder & Normalized MC Math
 // ==========================================
 function matchEventDiscriminator(buf, targetDisc) {
   try {
@@ -581,6 +626,42 @@ function matchEventDiscriminator(buf, targetDisc) {
   }
 }
 
+function normalizeSolAmount(rawSol) {
+  const n = Number(rawSol) || 0;
+  if (n <= 0) return 0;
+  // Values > 1,000,000 are in lamports (1e9)
+  return n > 1_000_000 ? n / 1e9 : n;
+}
+
+function normalizeTokenAmount(rawTokens, decimals = PUMP_TOKEN_DECIMALS) {
+  const n = Number(rawTokens) || 0;
+  if (n <= 0) return 0;
+  const divisor = Math.pow(10, decimals);
+  // Values > 1.5B are in raw base units and must be divided by 10^decimals (1,000,000 for Pump.fun)
+  return n > 1_500_000_000 ? n / divisor : n;
+}
+
+function calculateMarketCapSol(token) {
+  try {
+    const supply = token.totalSupply > 0 ? token.totalSupply : PUMP_TOTAL_SUPPLY;
+    const vSol = normalizeSolAmount(token.vSolInBondingCurve);
+    const vTokens = normalizeTokenAmount(token.vTokensInBondingCurve, token.decimals || PUMP_TOKEN_DECIMALS);
+
+    if (vSol > 0 && vTokens > 0) {
+      const pricePerTokenSol = vSol / vTokens;
+      return pricePerTokenSol * supply;
+    }
+
+    if (token.marketCapSol > 0 && token.marketCapSol < 100_000) {
+      return token.marketCapSol;
+    }
+
+    return 0;
+  } catch (err) {
+    return 0;
+  }
+}
+
 function decodeTradesFromLogs(logs, expectedMint, token) {
   const events = [];
 
@@ -588,6 +669,7 @@ function decodeTradesFromLogs(logs, expectedMint, token) {
     if (!Array.isArray(logs)) return events;
 
     let touchesRaydium = false;
+    const tokenDivisor = Math.pow(10, token.decimals || PUMP_TOKEN_DECIMALS);
 
     for (const line of logs) {
       if (typeof line !== 'string') continue;
@@ -621,10 +703,11 @@ function decodeTradesFromLogs(logs, expectedMint, token) {
           let marketCapSol = 0;
           if (virtualSolReserves > 0n && virtualTokenReserves > 0n) {
             const vSol = Number(virtualSolReserves) / 1e9;
-            const vTokens = Number(virtualTokenReserves) / 1e6;
-            token.vSolInBondingCurve = vSol;
+            const vTokens = Number(virtualTokenReserves) / tokenDivisor;
             if (vTokens > 0) {
-              marketCapSol = (vSol / vTokens) * 1_000_000_000;
+              token.vSolInBondingCurve = vSol;
+              token.vTokensInBondingCurve = vTokens;
+              marketCapSol = (vSol / vTokens) * PUMP_TOTAL_SUPPLY;
               token.marketCapSol = marketCapSol;
             }
           }
@@ -632,7 +715,7 @@ function decodeTradesFromLogs(logs, expectedMint, token) {
           events.push({
             txType: isBuy ? 'buy' : 'sell',
             solAmount: Number(solLamports) / 1e9,
-            tokenAmount: Number(tokenRaw) / 1e6,
+            tokenAmount: Number(tokenRaw) / tokenDivisor,
             trader: user,
             marketCapSol,
           });
@@ -649,13 +732,16 @@ function decodeTradesFromLogs(logs, expectedMint, token) {
         const userQuoteAmountIn = buf.readBigUInt64LE(psBuyOffset + 104);
         const user = encodeBase58(buf.subarray(psBuyOffset + 144, psBuyOffset + 176));
 
+        // Guard against misordered quote/base reserves: quote WSOL on PumpSwap should be realistic (< 50,000 SOL)
+        const qSol = Number(poolQuoteReserves) / 1e9;
+        const bTokens = Number(poolBaseReserves) / tokenDivisor;
         let marketCapSol = 0;
-        if (poolQuoteReserves > 0n && poolBaseReserves > 0n) {
-          const qSol = Number(poolQuoteReserves) / 1e9;
-          const bTokens = Number(poolBaseReserves) / 1e6;
-          token.poolSolReserves = qSol;
-          if (bTokens > 0) {
-            marketCapSol = (qSol / bTokens) * 1_000_000_000;
+
+        if (qSol > 0 && qSol < 50_000 && bTokens > 1000) {
+          token.vSolInBondingCurve = qSol;
+          token.vTokensInBondingCurve = bTokens;
+          marketCapSol = (qSol / bTokens) * PUMP_TOTAL_SUPPLY;
+          if (marketCapSol < 100_000) {
             token.marketCapSol = marketCapSol;
           }
         }
@@ -663,7 +749,7 @@ function decodeTradesFromLogs(logs, expectedMint, token) {
         events.push({
           txType: 'buy',
           solAmount: Number(userQuoteAmountIn) / 1e9,
-          tokenAmount: Number(baseAmountOut) / 1e6,
+          tokenAmount: Number(baseAmountOut) / tokenDivisor,
           trader: user,
           marketCapSol,
         });
@@ -679,13 +765,15 @@ function decodeTradesFromLogs(logs, expectedMint, token) {
         const userQuoteAmountOut = buf.readBigUInt64LE(psSellOffset + 104);
         const user = encodeBase58(buf.subarray(psSellOffset + 144, psSellOffset + 176));
 
+        const qSol = Number(poolQuoteReserves) / 1e9;
+        const bTokens = Number(poolBaseReserves) / tokenDivisor;
         let marketCapSol = 0;
-        if (poolQuoteReserves > 0n && poolBaseReserves > 0n) {
-          const qSol = Number(poolQuoteReserves) / 1e9;
-          const bTokens = Number(poolBaseReserves) / 1e6;
-          token.poolSolReserves = qSol;
-          if (bTokens > 0) {
-            marketCapSol = (qSol / bTokens) * 1_000_000_000;
+
+        if (qSol > 0 && qSol < 50_000 && bTokens > 1000) {
+          token.vSolInBondingCurve = qSol;
+          token.vTokensInBondingCurve = bTokens;
+          marketCapSol = (qSol / bTokens) * PUMP_TOTAL_SUPPLY;
+          if (marketCapSol < 100_000) {
             token.marketCapSol = marketCapSol;
           }
         }
@@ -693,7 +781,7 @@ function decodeTradesFromLogs(logs, expectedMint, token) {
         events.push({
           txType: 'sell',
           solAmount: Number(userQuoteAmountOut) / 1e9,
-          tokenAmount: Number(baseAmountIn) / 1e6,
+          tokenAmount: Number(baseAmountIn) / tokenDivisor,
           trader: user,
           marketCapSol,
         });
@@ -727,7 +815,34 @@ async function fetchTxV1(signature) {
   ]);
 }
 
-// A. RugCheck + On-Chain Mint/Freeze Authority Verification
+// Resolve true on-chain creation timestamp from oldest signature if discovered via migration
+async function resolveTrueTokenAgeSeconds(token) {
+  try {
+    if (token.hasExactCreateTime) {
+      return Math.max(0, (Date.now() - token.createdAt) / 1000);
+    }
+
+    const sigs = await chainstackRpcCall('getSignaturesForAddress', [
+      token.mint,
+      { limit: 1000 },
+    ]);
+
+    if (Array.isArray(sigs) && sigs.length > 0) {
+      const oldestSig = sigs[sigs.length - 1];
+      if (oldestSig?.blockTime) {
+        token.createdAt = oldestSig.blockTime * 1000;
+        token.hasExactCreateTime = true;
+        return Math.max(0, (Date.now() - token.createdAt) / 1000);
+      }
+    }
+
+    return Math.max(0, (Date.now() - token.createdAt) / 1000);
+  } catch (err) {
+    return Math.max(0, (Date.now() - token.createdAt) / 1000);
+  }
+}
+
+// A. RugCheck + On-Chain Mint/Freeze Authority + Metadata Enrichment
 async function analyzeRugCheckAndAuthorities(token) {
   try {
     const mint = token.mint;
@@ -741,9 +856,11 @@ async function analyzeRugCheckAndAuthorities(token) {
       chainstackRpcCall('getAccountInfo', [mint, { encoding: 'jsonParsed' }]),
     ]);
 
-    // Check Mint & Freeze Authority directly on-chain
     const mintParsed = mintAccountRes?.value?.data?.parsed?.info;
     if (mintParsed) {
+      if (Number.isFinite(Number(mintParsed.decimals))) {
+        token.decimals = Number(mintParsed.decimals);
+      }
       if (mintParsed.mintAuthority !== null && mintParsed.mintAuthority !== undefined) {
         return { passed: false, reason: 'Mint Authority is NOT revoked' };
       }
@@ -767,13 +884,20 @@ async function analyzeRugCheckAndAuthorities(token) {
         ? Number(summary.lpLockedPct)
         : null;
 
-    if (token.migrated && (lpLockedPct === null || !Number.isFinite(lpLockedPct))) {
+    let rugCheckTokenName = summary?.tokenMeta?.name || null;
+    let rugCheckTokenSymbol = summary?.tokenMeta?.symbol || null;
+
+    if (token.migrated || isPlaceholderTokenName(token.name, token.symbol)) {
       try {
         const fullRes = await axios.get(`${RUGCHECK_BASE_URL}/${mint}/report`, {
           headers: { Accept: 'application/json' },
           timeout: 8000,
         });
         const full = fullRes?.data || {};
+
+        if (!rugCheckTokenName && full?.tokenMeta?.name) rugCheckTokenName = full.tokenMeta.name;
+        if (!rugCheckTokenSymbol && full?.tokenMeta?.symbol) rugCheckTokenSymbol = full.tokenMeta.symbol;
+
         if (Array.isArray(full.risks)) {
           const fullDanger = full.risks.find((r) => String(r?.level || '').toLowerCase() === 'danger');
           if (fullDanger) {
@@ -783,11 +907,16 @@ async function analyzeRugCheckAndAuthorities(token) {
             };
           }
         }
-        if (Array.isArray(full.markets)) {
+        if (Array.isArray(full.markets) && (lpLockedPct === null || !Number.isFinite(lpLockedPct))) {
           const lockMarket = full.markets.find((m) => m?.lp && Number.isFinite(Number(m.lp.lpLockedPct)));
           if (lockMarket) lpLockedPct = Number(lockMarket.lp.lpLockedPct);
         }
       } catch (_) {}
+    }
+
+    if (isPlaceholderTokenName(token.name, token.symbol)) {
+      if (rugCheckTokenName) token.name = rugCheckTokenName;
+      if (rugCheckTokenSymbol) token.symbol = rugCheckTokenSymbol;
     }
 
     if (token.migrated && lpLockedPct !== null && Number.isFinite(lpLockedPct) && lpLockedPct < MIN_LP_LOCKED_PCT) {
@@ -823,10 +952,12 @@ async function analyzeTop10And20Holders(token) {
 
     const accounts = largestResult?.value;
     if (!Array.isArray(accounts) || accounts.length === 0) {
-      return null;
+      return { top10Pct: 0, top20Pct: 0, totalSupply: PUMP_TOTAL_SUPPLY };
     }
 
-    const totalSupply = Number(supplyResult?.value?.uiAmount) || 1_000_000_000;
+    const totalSupply = Number(supplyResult?.value?.uiAmount) || PUMP_TOTAL_SUPPLY;
+    token.totalSupply = totalSupply;
+
     const candidateAccounts = accounts.slice(0, 20);
     const tokenAccountAddresses = candidateAccounts.map((acc) => acc.address);
 
@@ -893,7 +1024,7 @@ async function analyzeTop10And20Holders(token) {
     };
   } catch (err) {
     console.error(`⚠️ Error in analyzeTop10And20Holders (${token.mint}):`, err.message);
-    return { top10Pct: 0, top20Pct: 0, totalSupply: 1_000_000_000 };
+    return { top10Pct: 0, top20Pct: 0, totalSupply: PUMP_TOTAL_SUPPLY };
   }
 }
 
@@ -911,7 +1042,6 @@ async function analyzeDevBehaviorAndHistory(token, totalSupply) {
   try {
     if (!token.dev) return result;
 
-    // 1. Fetch dev current token balance + last 15 signatures
     const [devAccountsRes, devSigsRes] = await Promise.all([
       chainstackRpcCall('getTokenAccountsByOwner', [
         token.dev,
@@ -934,7 +1064,6 @@ async function analyzeDevBehaviorAndHistory(token, totalSupply) {
       result.devStatus = `Holding ${result.devHoldingPct.toFixed(1)}% ⚠️`;
     }
 
-    // 2. Inspect up to 6 recent dev transactions (with maxSupportedTransactionVersion: 1) for prior launches & insider SOL funding
     const sigs = Array.isArray(devSigsRes) ? devSigsRes.slice(0, 6) : [];
     const txs = await Promise.all(
       sigs
@@ -960,7 +1089,6 @@ async function analyzeDevBehaviorAndHistory(token, totalSupply) {
         }
       }
 
-      // Detect direct SOL transfers from Dev to potential insider wallets
       const accountKeys = (tx.transaction?.message?.accountKeys || []).map((k) =>
         typeof k === 'string' ? k : k.pubkey
       );
@@ -975,7 +1103,6 @@ async function analyzeDevBehaviorAndHistory(token, totalSupply) {
             if (!receiver || KNOWN_DEX_PROGRAMS.has(receiver)) continue;
             const preBal = tx.meta?.preBalances?.[idx] || 0;
             const postBal = tx.meta?.postBalances?.[idx] || 0;
-            // Receiver gained >= 0.05 SOL
             if (postBal - preBal >= 0.05 * 1e9) {
               result.fundedWallets.add(receiver);
             }
@@ -1010,6 +1137,7 @@ async function analyzeEarlyBuyersAndWallets(token, devFundedWallets) {
     holdCount: 0,
     soldPartCount: 0,
     soldCount: 0,
+    earlyBuyerCount: 0,
   };
 
   try {
@@ -1019,7 +1147,6 @@ async function analyzeEarlyBuyersAndWallets(token, devFundedWallets) {
 
     if (earlyBuyCandidates.length === 0) return summary;
 
-    // Fetch first 15-18 transactions using maxSupportedTransactionVersion: 1
     const txDetails = await Promise.all(
       earlyBuyCandidates.map(async (entry) => {
         const tx = await fetchTxV1(entry.signature);
@@ -1027,8 +1154,8 @@ async function analyzeEarlyBuyersAndWallets(token, devFundedWallets) {
       })
     );
 
-    const slotMap = new Map();             // slot -> Set(wallets)
-    const earlyBuyerMap = new Map();       // wallet -> { boughtTokens, firstTimestampMs }
+    const slotMap = new Map();
+    const earlyBuyerMap = new Map();
     const sniperWallets = new Set();
     const insiderWallets = new Set();
     const kolSet = new Set();
@@ -1049,7 +1176,6 @@ async function analyzeEarlyBuyersAndWallets(token, devFundedWallets) {
 
       if (!buyer) continue;
 
-      // Calculate exact tokens bought in this tx
       let preAmt = 0;
       let postAmt = 0;
       for (const p of tx.meta?.preTokenBalances || []) {
@@ -1066,42 +1192,35 @@ async function analyzeEarlyBuyersAndWallets(token, devFundedWallets) {
       if (boughtTokens <= 0) continue;
 
       if (buyer !== token.dev) {
-        // 1. Bundles (same slot)
         if (slot > 0) {
           if (!slotMap.has(slot)) slotMap.set(slot, new Set());
           slotMap.get(slot).add(buyer);
         }
 
-        // 2. Snipers (bought within first 2 seconds of launch)
         if (blockTimeMs - launchTimeMs <= 2000) {
           sniperWallets.add(buyer);
         }
 
-        // 3. Insiders (received direct SOL funding from dev)
         if (devFundedWallets.has(buyer)) {
           insiderWallets.add(buyer);
         }
 
-        // 4. KOLs matching
         if (KNOWN_KOLS.has(buyer)) {
           kolSet.add(KNOWN_KOLS.get(buyer));
         }
 
-        // Track cumulative early buys per wallet
         const prev = earlyBuyerMap.get(buyer) || { boughtTokens: 0 };
         prev.boughtTokens += boughtTokens;
         earlyBuyerMap.set(buyer, prev);
       }
     }
 
-    // Also match all discovered buyers across token.trades against KNOWN_KOLS
     for (const t of token.trades) {
       if (t.trader && KNOWN_KOLS.has(t.trader)) {
         kolSet.add(KNOWN_KOLS.get(t.trader));
       }
     }
 
-    // Count bundled wallets (slots with >= 2 distinct buyers)
     const bundledWallets = new Set();
     for (const walletsInSlot of slotMap.values()) {
       if (walletsInSlot.size >= 2) {
@@ -1109,10 +1228,11 @@ async function analyzeEarlyBuyersAndWallets(token, devFundedWallets) {
       }
     }
 
-    // Also check direct SOL funding from dev for top 3 early buyers if not already flagged
     const topEarlyBuyers = [...earlyBuyerMap.entries()]
       .sort((a, b) => b[1].boughtTokens - a[1].boughtTokens)
       .slice(0, 5);
+
+    summary.earlyBuyerCount = topEarlyBuyers.length;
 
     if (token.dev && topEarlyBuyers.length > 0) {
       const top3 = topEarlyBuyers.slice(0, 3);
@@ -1135,7 +1255,6 @@ async function analyzeEarlyBuyersAndWallets(token, devFundedWallets) {
       );
     }
 
-    // Check current Hold / Sold Part / Sold status for top 5 early buyers on-chain
     await Promise.all(
       topEarlyBuyers.map(async ([buyerWallet, info]) => {
         const balRes = await chainstackRpcCall('getTokenAccountsByOwner', [
@@ -1170,86 +1289,51 @@ async function analyzeEarlyBuyersAndWallets(token, devFundedWallets) {
 }
 
 // ==========================================
-// 8. Alpha Score Calculator (0 - 100 Points)
+// 8. Strict Alpha Score Calculator (Base 50, -10 per Sniper/Bundle)
 // ==========================================
 function calculateAlphaScore(metrics) {
-  let score = 0;
+  let score = 50; // Base score = 50
 
-  // 1. Buyers Growth & Buy/Sell Dominance (25 pts max)
+  // 1. Positive Bonuses (Max +50)
   const { buyRatioPct, uniqueBuyersCount, buyersVelocityPerMin } = metrics.flow;
-  let flowScore = 0;
-  if (buyRatioPct >= 75) flowScore += 14;
-  else if (buyRatioPct >= 70) flowScore += 12;
-  else if (buyRatioPct >= 62) flowScore += 9;
-  else if (buyRatioPct >= 55) flowScore += 5;
-  else flowScore += 2;
+  if (buyRatioPct >= 75) score += 10;
+  else if (buyRatioPct >= 70) score += 6;
+  else if (buyRatioPct >= 65) score += 3;
 
-  if (uniqueBuyersCount >= 30 || buyersVelocityPerMin >= 35) flowScore += 11;
-  else if (uniqueBuyersCount >= 20 || buyersVelocityPerMin >= 22) flowScore += 9;
-  else if (uniqueBuyersCount >= 12) flowScore += 6;
-  else flowScore += 3;
-  score += Math.min(25, flowScore);
+  if (uniqueBuyersCount >= 25 || buyersVelocityPerMin >= 25) score += 8;
+  else if (uniqueBuyersCount >= 15 || buyersVelocityPerMin >= 15) score += 5;
+  else if (uniqueBuyersCount >= 10) score += 2;
 
-  // 2. Liquidity Quality & Bonding Curve (20 pts max)
-  const { bondingCurvePct, isMigrated } = metrics.liquidity;
-  let liqScore = 10; // Passed RugCheck locked/curve & revoked authorities
-  if (isMigrated || bondingCurvePct >= 95) liqScore += 10;
-  else if (bondingCurvePct >= 85) liqScore += 9;
-  else if (bondingCurvePct >= 70) liqScore += 7;
-  else liqScore += 4;
-  score += Math.min(20, liqScore);
+  // Early buyers holding bonus (max +14)
+  const { snipersCount, bundledWalletsCount, insidersCount, holdCount, soldCount, kolHits } = metrics.early;
+  score += Math.min(12, holdCount * 3);
+  if (holdCount >= 2 && soldCount === 0) score += 2;
 
-  // 3. Holder Distribution (20 pts max)
+  // Holder distribution bonus (max +10)
   const { top10Pct, top20Pct } = metrics.holders;
-  let holderScore = 0;
-  if (top10Pct < 18) holderScore += 10;
-  else if (top10Pct < 22) holderScore += 9;
-  else if (top10Pct < 26) holderScore += 6;
-  else if (top10Pct < 30) holderScore += 3;
+  if (top10Pct < 20) score += 5;
+  else if (top10Pct < 25) score += 3;
 
-  if (top20Pct < 30) holderScore += 10;
-  else if (top20Pct < 35) holderScore += 9;
-  else if (top20Pct < 42) holderScore += 6;
-  else if (top20Pct < 50) holderScore += 3;
-  score += Math.min(20, holderScore);
+  if (top20Pct < 32) score += 5;
+  else if (top20Pct < 40) score += 3;
 
-  // 4. Dev Behavior & History (15 pts max)
+  // Dev cleanliness & Bonding Curve bonus (max +8)
   const { devHoldingPct, isSerialRugger } = metrics.dev;
-  let devScore = 0;
-  if (devHoldingPct < 2) devScore += 8;
-  else if (devHoldingPct < 4) devScore += 5;
-  else if (devHoldingPct < 6) devScore += 2;
+  if (devHoldingPct < 2 && !isSerialRugger) score += 5;
+  else if (devHoldingPct < 4 && !isSerialRugger) score += 2;
 
-  if (!isSerialRugger) devScore += 7;
-  else devScore += 1;
-  score += Math.min(15, devScore);
+  const { bondingCurvePct, isMigrated } = metrics.liquidity;
+  if (isMigrated || bondingCurvePct >= 85) score += 3;
 
-  // 5. Early Wallet Quality (20 pts max)
-  const { snipersCount, bundledWalletsCount, insidersCount, holdCount, kolHits } = metrics.early;
-  let walletScore = 0;
+  // KOL bonus
+  if (kolHits.length > 0) score += 2;
 
-  if (snipersCount <= 1) walletScore += 5;
-  else if (snipersCount <= 3) walletScore += 3;
-  else if (snipersCount <= 5) walletScore += 1;
-
-  if (bundledWalletsCount === 0) walletScore += 5;
-  else if (bundledWalletsCount <= 2) walletScore += 3;
-  else if (bundledWalletsCount <= 4) walletScore += 1;
-
-  if (insidersCount === 0) walletScore += 5;
-  else if (insidersCount === 1) walletScore += 2;
-
-  if (holdCount >= 4) walletScore += 5;
-  else if (holdCount === 3) walletScore += 4;
-  else if (holdCount === 2) walletScore += 2;
-  else if (holdCount === 1) walletScore += 1;
-
-  // Small bonus if a known KOL is holding early
-  if (kolHits.length > 0 && walletScore < 20) {
-    walletScore = Math.min(20, walletScore + 2);
-  }
-
-  score += Math.min(20, walletScore);
+  // 2. Heavy Penalties (-10 per Sniper, -10 per Bundle, plus Insiders & Serial Dev)
+  score -= snipersCount * 10;
+  score -= bundledWalletsCount * 10;
+  score -= insidersCount * 8;
+  if (isSerialRugger) score -= 15;
+  if (top10Pct > 30) score -= 10;
 
   return Math.min(100, Math.max(0, Math.round(score)));
 }
@@ -1386,7 +1470,8 @@ async function checkAllMultipliers() {
       const currentPrice = pricesMap.get(mint);
       if (!currentPrice || currentPrice <= 0) continue;
 
-      const currentMC = currentPrice * (tracker.totalSupply || 1_000_000_000);
+      const currentMC = currentPrice * (tracker.totalSupply || PUMP_TOTAL_SUPPLY);
+      if (currentMC > MAX_VALID_MC_USD * 50) continue; // Ignore bogus extreme outlier
 
       let targetLevel = null;
       for (const level of MULTIPLIER_LEVELS) {
@@ -1420,13 +1505,31 @@ function startMultiplierTracker() {
 // ==========================================
 // 10. Gate 1 & Deep Alpha Analysis Pipeline
 // ==========================================
-function calculateMarketCapSol(token) {
+async function resolveValidatedMarketCapUsd(token, solPriceUsd, dexInfo) {
   try {
-    if (token.marketCapSol > 0) return token.marketCapSol;
-    if (token.vSolInBondingCurve > 0 && token.vTokensInBondingCurve > 0) {
-      const pricePerTokenSol = token.vSolInBondingCurve / token.vTokensInBondingCurve;
-      return pricePerTokenSol * 1_000_000_000;
+    const supply = token.totalSupply > 0 ? token.totalSupply : PUMP_TOTAL_SUPPLY;
+
+    // 1. Prefer DexScreener MC if available and valid
+    if (dexInfo && dexInfo.marketCapUsd > 0 && dexInfo.marketCapUsd <= MAX_VALID_MC_USD) {
+      return dexInfo.marketCapUsd;
     }
+
+    // 2. Fallback to Jupiter USD price * supply
+    const jupMap = await fetchBatchTokenPricesUsd([token.mint]);
+    const jupPrice = jupMap.get(token.mint);
+    if (jupPrice > 0) {
+      const jupMc = jupPrice * supply;
+      if (jupMc > 0 && jupMc <= MAX_VALID_MC_USD) {
+        return jupMc;
+      }
+    }
+
+    // 3. Fallback to normalized bonding curve reserves formula
+    const mcSol = calculateMarketCapSol(token);
+    if (mcSol > 0 && solPriceUsd > 0) {
+      return mcSol * solPriceUsd;
+    }
+
     return 0;
   } catch (err) {
     return 0;
@@ -1447,10 +1550,10 @@ async function evaluateGate1AndRunDeepAnalysis(token) {
   }
 
   const now = Date.now();
-  const ageSeconds = (now - token.windowStartAt) / 1000;
+  const initialAgeSeconds = (now - token.createdAt) / 1000;
 
-  // Gate 1 Condition 1: Age <= 60 seconds
-  if (ageSeconds > GATE1_MAX_AGE_SECONDS) {
+  // Quick check using local createdAt when exact creation time is known
+  if (token.hasExactCreateTime && initialAgeSeconds > GATE1_MAX_AGE_SECONDS) {
     unsubscribeMintOnChainstack(mint);
     return;
   }
@@ -1459,22 +1562,41 @@ async function evaluateGate1AndRunDeepAnalysis(token) {
   if (solPriceUsd <= 0) return;
 
   const mcSol = calculateMarketCapSol(token);
-  const marketCapUsd = mcSol * solPriceUsd;
+  const preliminaryMcUsd = mcSol * solPriceUsd;
 
-  // Gate 1 Condition 2: MC > $60,000
-  if (marketCapUsd <= GATE1_MIN_MC_USD) return;
+  // Gate 1: MC must be > $60,000 and <= $10,000,000 (reject obvious 1000x anomalies)
+  if (preliminaryMcUsd <= GATE1_MIN_MC_USD || preliminaryMcUsd > MAX_VALID_MC_USD) {
+    if (preliminaryMcUsd > MAX_VALID_MC_USD) {
+      analyzedTokens.add(mint);
+      unsubscribeMintOnChainstack(mint);
+    }
+    return;
+  }
 
-  // Passed Gate 1! Lock and mark analyzed to avoid duplicate Chainstack RPC expenditure
   isRunningDeepAnalysis = true;
   analyzedTokens.add(mint);
   unsubscribeMintOnChainstack(mint);
 
   try {
-    console.log(
-      `🎯 Gate 1 Passed: $${token.symbol} (${mint}) | MC: ${formatUsd(marketCapUsd)} | Age: ${ageSeconds.toFixed(1)}s. Starting deep on-chain analysis...`
-    );
+    // Verify true on-chain age (never trust migration time!)
+    const trueAgeSeconds = await resolveTrueTokenAgeSeconds(token);
+    if (trueAgeSeconds > GATE1_MAX_AGE_SECONDS) {
+      console.log(
+        `⏳ Rejected $${token.symbol} (${mint}): True on-chain age is ${Math.round(trueAgeSeconds)}s (> ${GATE1_MAX_AGE_SECONDS}s)`
+      );
+      return;
+    }
 
-    // 1. Security & RugCheck Authorities
+    // Fetch DexScreener info for real name/symbol & cross-checked MC
+    const dexInfo = await fetchDexScreenerTokenInfo(mint);
+    if (dexInfo) {
+      if (isPlaceholderTokenName(token.name, token.symbol)) {
+        if (dexInfo.name) token.name = dexInfo.name;
+        if (dexInfo.symbol) token.symbol = dexInfo.symbol;
+      }
+    }
+
+    // 1. Security & RugCheck Authorities (also enriches missing name/symbol from RugCheck)
     const security = await analyzeRugCheckAndAuthorities(token);
     if (!security.passed) {
       console.log(`🚫 Security rejected $${token.symbol} (${mint}): ${security.reason}`);
@@ -1483,7 +1605,23 @@ async function evaluateGate1AndRunDeepAnalysis(token) {
 
     if (isSleeping) return;
 
-    // 2. Volume & Flow Metrics (computed from local zero-RPC WebSocket events)
+    // 2. Top 10 & Top 20 Holders + Validated MC check (< $10M)
+    const holders = await analyzeTop10And20Holders(token);
+    if (isSleeping) return;
+
+    const validatedMcUsd = await resolveValidatedMarketCapUsd(token, solPriceUsd, dexInfo);
+    if (validatedMcUsd <= GATE1_MIN_MC_USD || validatedMcUsd > MAX_VALID_MC_USD) {
+      console.log(
+        `🚫 Rejected $${token.symbol} (${mint}): Invalid/Out-of-range MC (${formatUsd(validatedMcUsd)})`
+      );
+      return;
+    }
+
+    console.log(
+      `🎯 Gate 1 Verified: $${token.symbol} (${mint}) | MC: ${formatUsd(validatedMcUsd)} | True Age: ${Math.round(trueAgeSeconds)}s. Running deep analysis...`
+    );
+
+    // 3. Volume & Flow Metrics
     const buyTrades = token.trades.filter((t) => t.txType === 'buy');
     const sellTrades = token.trades.filter((t) => t.txType === 'sell');
     const buyCount = buyTrades.length;
@@ -1492,12 +1630,13 @@ async function evaluateGate1AndRunDeepAnalysis(token) {
     const totalVolumeUsd = totalVolumeSol * solPriceUsd;
     const uniqueBuyersSet = new Set(buyTrades.map((t) => t.trader).filter(Boolean));
     const buyRatioPct = (buyCount / Math.max(1, buyCount + sellCount)) * 100;
-    const buyersVelocityPerMin = uniqueBuyersSet.size / Math.max(0.1, ageSeconds / 60);
+    const buyersVelocityPerMin = uniqueBuyersSet.size / Math.max(0.1, trueAgeSeconds / 60);
 
+    const vSolNormalized = normalizeSolAmount(token.vSolInBondingCurve);
     const bondingCurvePct = token.migrated
       ? 100
-      : token.vSolInBondingCurve > PUMP_INITIAL_VIRTUAL_SOL
-      ? Math.min(100, ((token.vSolInBondingCurve - PUMP_INITIAL_VIRTUAL_SOL) / PUMP_GRADUATION_SOL_RAISED) * 100)
+      : vSolNormalized > PUMP_INITIAL_VIRTUAL_SOL
+      ? Math.min(100, ((vSolNormalized - PUMP_INITIAL_VIRTUAL_SOL) / PUMP_GRADUATION_SOL_RAISED) * 100)
       : 85;
 
     const flow = {
@@ -1511,18 +1650,31 @@ async function evaluateGate1AndRunDeepAnalysis(token) {
       bondingCurvePct,
     };
 
-    // 3. Top 10 & Top 20 Holders + Dev Analysis
-    const holders = await analyzeTop10And20Holders(token);
-    if (isSleeping) return;
-
+    // 4. Dev Behavior & Early Wallets Analysis
     const dev = await analyzeDevBehaviorAndHistory(token, holders.totalSupply);
     if (isSleeping) return;
 
-    // 4. Early Buyers, Snipers, Bundles, Insiders & KOLs
     const early = await analyzeEarlyBuyersAndWallets(token, dev.fundedWallets);
     if (isSleeping) return;
 
-    // 5. Calculate 0-100 Alpha Score
+    // 5. Auto-Reject Corrupt Tokens:
+    // - All early buyers sold (holdCount === 0)
+    // - Snipers + Bundles combined > 5
+    if (early.holdCount === 0) {
+      console.log(
+        `🚫 Auto-rejected $${token.symbol} (${mint}): All early buyers sold (Early Buyers Hold === 0)`
+      );
+      return;
+    }
+
+    if (early.snipersCount + early.bundledWalletsCount > 5) {
+      console.log(
+        `🚫 Auto-rejected $${token.symbol} (${mint}): Excessive Snipers + Bundles (${early.snipersCount} + ${early.bundledWalletsCount} > 5)`
+      );
+      return;
+    }
+
+    // 6. Calculate Strict Alpha Score (Base 50, -10 per Sniper/Bundle)
     const alphaScore = calculateAlphaScore({
       flow,
       liquidity: { bondingCurvePct, isMigrated: token.migrated },
@@ -1532,7 +1684,7 @@ async function evaluateGate1AndRunDeepAnalysis(token) {
     });
 
     console.log(
-      `📊 Deep Analysis Result for $${token.symbol} (${mint}): Alpha Score = ${alphaScore}/100 (Top10: ${holders.top10Pct.toFixed(1)}%, Top20: ${holders.top20Pct.toFixed(1)}%, Snipers: ${early.snipersCount}, Bundles: ${early.bundledWalletsCount}, Insiders: ${early.insidersCount})`
+      `📊 Deep Analysis Result for $${token.symbol} (${mint}): Alpha Score = ${alphaScore}/100 (Hold: ${early.holdCount}, Snipers: ${early.snipersCount}, Bundles: ${early.bundledWalletsCount}, Insiders: ${early.insidersCount})`
     );
 
     if (alphaScore < MIN_ALPHA_SCORE) {
@@ -1543,8 +1695,8 @@ async function evaluateGate1AndRunDeepAnalysis(token) {
     const messageId = await sendTelegramAlphaAlert({
       token,
       alphaScore,
-      marketCapUsd,
-      ageSeconds,
+      marketCapUsd: validatedMcUsd,
+      ageSeconds: trueAgeSeconds,
       security,
       flow,
       holders,
@@ -1555,18 +1707,17 @@ async function evaluateGate1AndRunDeepAnalysis(token) {
     if (messageId) {
       alertedTokens.add(mint);
 
-      if (marketCapUsd > 0) {
+      if (validatedMcUsd > 0) {
         trackedTokens.set(mint, {
           messageId,
           symbol: token.symbol || 'UNKNOWN',
-          initialMC: marketCapUsd,
-          totalSupply: holders.totalSupply || 1_000_000_000,
+          initialMC: validatedMcUsd,
+          totalSupply: holders.totalSupply || PUMP_TOTAL_SUPPLY,
           alertTime: Date.now(),
           lastMultiplier: 1,
         });
       }
 
-      // Enter 10-minute cooldown after alert
       activateCooldown();
     }
   } catch (err) {
@@ -1595,11 +1746,12 @@ function handleTokenCreate(data) {
         dev: data.traderPublicKey || null,
         bondingCurveKey: data.bondingCurveKey || null,
         createdAt: now,
-        windowStartAt: now,
+        hasExactCreateTime: true,
+        decimals: PUMP_TOKEN_DECIMALS,
+        totalSupply: PUMP_TOTAL_SUPPLY,
         marketCapSol: Number(data.marketCapSol) || 0,
-        vSolInBondingCurve: Number(data.vSolInBondingCurve) || 0,
-        vTokensInBondingCurve: Number(data.vTokensInBondingCurve) || 0,
-        poolSolReserves: 0,
+        vSolInBondingCurve: normalizeSolAmount(data.vSolInBondingCurve),
+        vTokensInBondingCurve: normalizeTokenAmount(data.vTokensInBondingCurve, PUMP_TOKEN_DECIMALS),
         migrated: false,
         pool: 'Pump.fun',
         devSold: false,
@@ -1607,14 +1759,14 @@ function handleTokenCreate(data) {
         seenSignatures: new Set(),
       };
 
-      const initialSol = Number(data.solAmount) || 0;
+      const initialSol = normalizeSolAmount(data.solAmount);
       if (initialSol > 0 && data.signature) {
         newToken.seenSignatures.add(data.signature);
         newToken.trades.push({
           signature: data.signature,
           txType: 'buy',
           solAmount: initialSol,
-          tokenAmount: Number(data.initialBuy) || 0,
+          tokenAmount: normalizeTokenAmount(data.initialBuy, PUMP_TOKEN_DECIMALS),
           trader: data.traderPublicKey || null,
           timestamp: now,
           slot: 0,
@@ -1643,10 +1795,16 @@ function handleTokenMigration(data) {
       const token = tokens.get(mint);
       token.migrated = true;
       token.pool = poolName;
-      token.windowStartAt = now; // Allow 60s evaluation window from graduation
-      analyzedTokens.delete(mint);
-      subscribeMintOnChainstack(mint);
+      if (data.name && isPlaceholderTokenName(token.name, token.symbol)) token.name = data.name;
+      if (data.symbol && isPlaceholderTokenName(token.name, token.symbol)) token.symbol = data.symbol;
+
+      // Only re-analyze if true age from original creation is still <= 60s
+      if ((now - token.createdAt) / 1000 <= GATE1_MAX_AGE_SECONDS) {
+        analyzedTokens.delete(mint);
+        subscribeMintOnChainstack(mint);
+      }
     } else {
+      // Unknown original creation time -> resolve true age via getSignaturesForAddress before alerting!
       tokens.set(mint, {
         mint,
         name: data.name || 'Migrated Token',
@@ -1654,11 +1812,12 @@ function handleTokenMigration(data) {
         dev: data.traderPublicKey || data.creator || null,
         bondingCurveKey: data.bondingCurveKey || null,
         createdAt: now,
-        windowStartAt: now,
+        hasExactCreateTime: false,
+        decimals: PUMP_TOKEN_DECIMALS,
+        totalSupply: PUMP_TOTAL_SUPPLY,
         marketCapSol: Number(data.marketCapSol) || 0,
         vSolInBondingCurve: 0,
         vTokensInBondingCurve: 0,
-        poolSolReserves: 0,
         migrated: true,
         pool: poolName,
         devSold: false,
@@ -1885,7 +2044,7 @@ function connectChainstackWss() {
         if (!isSleeping) {
           const now = Date.now();
           for (const [mint, token] of tokens.entries()) {
-            const ageSec = (now - token.windowStartAt) / 1000;
+            const ageSec = (now - token.createdAt) / 1000;
             if (!alertedTokens.has(mint) && !analyzedTokens.has(mint) && ageSec <= GATE1_SUB_TTL_SECONDS) {
               subscribeMintOnChainstack(mint);
             }
@@ -1930,7 +2089,6 @@ function connectChainstackWss() {
 // 13. Fast Window Pruning (<= 65s) & 10-Min Memory Cleanup
 // ==========================================
 function startCleanupTasks() {
-  // Prune tokens older than 65s every 10s to keep Chainstack WSS quota minimal
   setInterval(() => {
     try {
       if (isSleeping) {
@@ -1945,7 +2103,8 @@ function startCleanupTasks() {
           !token ||
           alertedTokens.has(mint) ||
           analyzedTokens.has(mint) ||
-          (now - token.windowStartAt) / 1000 > GATE1_SUB_TTL_SECONDS
+          (token.hasExactCreateTime && (now - token.createdAt) / 1000 > GATE1_SUB_TTL_SECONDS) ||
+          (!token.hasExactCreateTime && (now - token.createdAt) / 1000 > GATE1_SUB_TTL_SECONDS)
         ) {
           unsubscribeMintOnChainstack(mint);
         }
@@ -1955,7 +2114,6 @@ function startCleanupTasks() {
     }
   }, WINDOW_PRUNE_INTERVAL_MS);
 
-  // Full memory cleanup every 10 minutes
   setInterval(() => {
     try {
       const now = Date.now();
@@ -2001,7 +2159,7 @@ try {
       JSON.stringify({
         status: 'ok',
         scanner: 'Solana Smart Alpha Scanner',
-        gate1: `Age <= ${GATE1_MAX_AGE_SECONDS}s & MC > $${GATE1_MIN_MC_USD}`,
+        gate1: `Age <= ${GATE1_MAX_AGE_SECONDS}s & $${GATE1_MIN_MC_USD} < MC <= $${MAX_VALID_MC_USD}`,
         minAlphaScore: MIN_ALPHA_SCORE,
         isSleeping,
         cooldownRemainingMinutes: getSleepRemainingMinutes(),
@@ -2026,9 +2184,8 @@ try {
 // ==========================================
 async function startBot() {
   try {
-    console.log('🚀 Starting Solana Smart Alpha Scanner (Gate 1: <= 60s & > $60K MC | Score >= 75)...');
+    console.log('🚀 Starting Solana Smart Alpha Scanner (Fixed MC Math | Strict Alpha Score >= 75)...');
     await getSolPriceUsd();
-    // Refresh SOL price every 60s
     setInterval(() => {
       getSolPriceUsd();
     }, 60 * 1000);
