@@ -26,6 +26,7 @@ const DEXSCREENER_USER_AGENT = 'Mozilla/5.0 (Solana-Alpha-Scanner)';
 // Free APIs
 const DEXSCREENER_BOOSTS_URL = 'https://api.dexscreener.com/token-boosts/latest/v1';
 const DEXSCREENER_PROFILES_URL = 'https://api.dexscreener.com/token-profiles/latest/v1';
+const DEXSCREENER_SEARCH_PUMP_URL = 'https://api.dexscreener.com/latest/dex/search?q=pump';
 const DEXSCREENER_TOKENS_URL = 'https://api.dexscreener.com/latest/dex/tokens';
 const RUGCHECK_BASE_URL = 'https://api.rugcheck.xyz/v1/tokens';
 
@@ -40,9 +41,9 @@ const GATE1_MIN_PUMPFUN_LIQ_USD = 3500;           // >= $3,500 liquidity (still 
 
 // Gate 2: Security & Alpha Score Thresholds
 const MIN_LP_LOCKED_PCT = 90;                     // >= 90% LP locked/burned for migrated pools
-const MAX_TOP10_PERCENT = 22;                     // Top 10 <= 22%
-const MAX_TOP1_PERCENT = 3.5;                     // Top 1 <= 3.5%
-const MAX_DEV_HOLDING_PERCENT = 1;                // Dev must be sold or hold < 1%
+const MAX_TOP10_PERCENT = 27;                     // Top 10 <= 27%
+const MAX_TOP1_PERCENT = 5;                       // Top 1 whale <= 5%
+const MAX_DEV_HOLDING_PERCENT = 5;                // Dev holding <= 5%
 const MAX_SNIPERS_PLUS_BUNDLES = 6;               // Auto-reject if Snipers + Bundles > 6
 const MIN_ALPHA_SCORE = 75;                       // Minimum Alpha Score to alert
 const POST_ALERT_COOLDOWN_MS = 10 * 60 * 1000;    // 10-minute cooldown after alert
@@ -347,7 +348,7 @@ async function fetchTxV1(signature) {
 }
 
 // ==========================================
-// 5. DexScreener Single-Batch Discovery & Anti-429 Guard
+// 5. DexScreener Discovery (Boosts + Profiles + Organic Search) & Single-Batch Fetch
 // ==========================================
 function dexScreenerGet(url) {
   const run = async () => {
@@ -396,6 +397,41 @@ function dexScreenerGet(url) {
   return next;
 }
 
+function mergeSolanaPairsIntoMap(pairs, targetMap) {
+  if (!Array.isArray(pairs)) return;
+
+  for (const pair of pairs) {
+    if (String(pair?.chainId || '').toLowerCase() !== 'solana') continue;
+    const mint = pair?.baseToken?.address;
+    if (!mint) continue;
+
+    const liquidityUsd = Number(pair?.liquidity?.usd) || 0;
+    const volumeH1 = Number(pair?.volume?.h1) || 0;
+    const existing = targetMap.get(mint);
+
+    if (
+      !existing ||
+      liquidityUsd > existing.liquidityUsd ||
+      (liquidityUsd === existing.liquidityUsd && volumeH1 > existing.volumeH1)
+    ) {
+      targetMap.set(mint, {
+        mint,
+        pairAddress: pair.pairAddress || '',
+        dexId: String(pair.dexId || '').toLowerCase(),
+        name: pair?.baseToken?.name || 'Unknown',
+        symbol: pair?.baseToken?.symbol || 'UNKNOWN',
+        priceUsd: Number(pair.priceUsd) || 0,
+        marketCapUsd: Number(pair.marketCap) || Number(pair.fdv) || 0,
+        liquidityUsd,
+        volumeH1,
+        buysH1: Number(pair?.txns?.h1?.buys) || 0,
+        sellsH1: Number(pair?.txns?.h1?.sells) || 0,
+        pairCreatedAt: Number(pair.pairCreatedAt) || 0,
+      });
+    }
+  }
+}
+
 // Single HTTP request for up to 30 mints (NO loop)
 async function fetchDexScreenerPairsBatch(mints) {
   const bestPairsByMint = new Map();
@@ -406,70 +442,70 @@ async function fetchDexScreenerPairsBatch(mints) {
     if (batch.length === 0) return bestPairsByMint;
 
     const data = await dexScreenerGet(`${DEXSCREENER_TOKENS_URL}/${batch.join(',')}`);
-    const pairs = data?.pairs;
-    if (!Array.isArray(pairs)) return bestPairsByMint;
-
-    for (const pair of pairs) {
-      if (String(pair?.chainId || '').toLowerCase() !== 'solana') continue;
-      const mint = pair?.baseToken?.address;
-      if (!mint) continue;
-
-      const liquidityUsd = Number(pair?.liquidity?.usd) || 0;
-      const volumeH1 = Number(pair?.volume?.h1) || 0;
-      const existing = bestPairsByMint.get(mint);
-
-      if (
-        !existing ||
-        liquidityUsd > existing.liquidityUsd ||
-        (liquidityUsd === existing.liquidityUsd && volumeH1 > existing.volumeH1)
-      ) {
-        bestPairsByMint.set(mint, {
-          mint,
-          pairAddress: pair.pairAddress || '',
-          dexId: String(pair.dexId || '').toLowerCase(),
-          name: pair?.baseToken?.name || 'Unknown',
-          symbol: pair?.baseToken?.symbol || 'UNKNOWN',
-          priceUsd: Number(pair.priceUsd) || 0,
-          marketCapUsd: Number(pair.marketCap) || Number(pair.fdv) || 0,
-          liquidityUsd,
-          volumeH1,
-          buysH1: Number(pair?.txns?.h1?.buys) || 0,
-          sellsH1: Number(pair?.txns?.h1?.sells) || 0,
-          pairCreatedAt: Number(pair.pairCreatedAt) || 0,
-        });
-      }
-    }
+    mergeSolanaPairsIntoMap(data?.pairs, bestPairsByMint);
   } catch (err) {
     console.error('⚠️ Error in fetchDexScreenerPairsBatch:', err.message);
   }
   return bestPairsByMint;
 }
 
-async function fetchLatestSolanaCandidateMints() {
-  const mints = new Set();
+async function discoverAndBatchSolanaPairs() {
+  const allPairsMap = new Map();
+
   try {
     const boostsData = await dexScreenerGet(DEXSCREENER_BOOSTS_URL);
     const profilesData = await dexScreenerGet(DEXSCREENER_PROFILES_URL);
+    const organicSearchData = await dexScreenerGet(DEXSCREENER_SEARCH_PUMP_URL);
 
     const now = Date.now();
-    const addFromList = (list) => {
+    const isEligibleForBatch = (mint) => {
+      if (!mint || alertedTokens.has(mint)) return false;
+      const rejectedAt = rejectedTokensCache.get(mint);
+      if (rejectedAt && now - rejectedAt < REJECT_COOLDOWN_MS) return false;
+      return true;
+    };
+
+    const priorityMints = new Set(); // Boosts & Profiles mints (lack pair data, need tokens endpoint)
+    const addMintsFromList = (list) => {
       if (!Array.isArray(list)) return;
       for (const item of list) {
         if (String(item?.chainId || '').toLowerCase() !== 'solana' || !item?.tokenAddress) continue;
         const mint = String(item.tokenAddress).trim();
-        if (alertedTokens.has(mint)) continue;
-        const rejectedAt = rejectedTokensCache.get(mint);
-        if (rejectedAt && now - rejectedAt < REJECT_COOLDOWN_MS) continue;
-        mints.add(mint);
+        if (isEligibleForBatch(mint)) {
+          priorityMints.add(mint);
+        }
       }
     };
 
-    addFromList(boostsData);
-    addFromList(profilesData);
+    addMintsFromList(boostsData);
+    addMintsFromList(profilesData);
+
+    // Extract organic Solana pairs from search?q=pump and merge directly
+    const organicPairs = Array.isArray(organicSearchData?.pairs) ? organicSearchData.pairs : [];
+    mergeSolanaPairsIntoMap(organicPairs, allPairsMap);
+
+    const combinedBatchMints = [...priorityMints];
+    for (const pair of organicPairs) {
+      if (String(pair?.chainId || '').toLowerCase() !== 'solana') continue;
+      const mint = pair?.baseToken?.address;
+      if (isEligibleForBatch(mint) && !priorityMints.has(mint)) {
+        priorityMints.add(mint);
+        combinedBatchMints.push(mint);
+      }
+    }
+
+    // Fetch up to 30 unique mints in 1 single HTTP request and merge freshest data
+    if (combinedBatchMints.length > 0) {
+      const batchPairs = await fetchDexScreenerPairsBatch(combinedBatchMints);
+      for (const [mint, pairObj] of batchPairs.entries()) {
+        allPairsMap.set(mint, pairObj);
+      }
+    }
   } catch (err) {
-    console.error('⚠️ Error in fetchLatestSolanaCandidateMints:', err.message);
+    console.error('⚠️ Error in discoverAndBatchSolanaPairs:', err.message);
   }
-  return [...mints].slice(0, DEXSCREENER_MAX_BATCH);
+
+  return allPairsMap;
 }
 
 // ==========================================
@@ -745,18 +781,18 @@ async function analyzeDevWallet(mint, dev, totalSupply) {
 
     res.devHoldingPct = totalSupply > 0 ? (devTokensHeld / totalSupply) * 100 : 0;
 
-    if (res.devHoldingPct >= MAX_DEV_HOLDING_PERCENT) {
+    if (res.devHoldingPct > MAX_DEV_HOLDING_PERCENT) {
       return {
         ...res,
         passed: false,
-        reason: `Dev still holds ${res.devHoldingPct.toFixed(2)}% (>= ${MAX_DEV_HOLDING_PERCENT}%)`,
+        reason: `Dev holds too much (${res.devHoldingPct.toFixed(2)}% > ${MAX_DEV_HOLDING_PERCENT}%)`,
       };
     }
 
     res.devStatus =
       res.devHoldingPct < 0.05
         ? 'Sold ✅'
-        : `Holding ${res.devHoldingPct.toFixed(2)}% ✅`;
+        : `Holding ${res.devHoldingPct.toFixed(2)}% (<=${MAX_DEV_HOLDING_PERCENT}% ✅)`;
 
     const sigs = Array.isArray(devSigsRes) ? devSigsRes.slice(0, 6) : [];
     const txs = await Promise.all(
@@ -999,12 +1035,13 @@ function calculateAlphaScore({ candidate, holders, dev, early }) {
 
   if (dev.devHoldingPct < 0.05) score += 7;
   else if (dev.devHoldingPct < 1) score += 4;
+  else if (dev.devHoldingPct <= 5) score += 2;
 
   if (holders.top10Pct <= 16) score += 3;
-  else if (holders.top10Pct <= 20) score += 2;
+  else if (holders.top10Pct <= 22) score += 2;
 
   if (holders.top1Pct <= 2.2) score += 2;
-  else if (holders.top1Pct <= 3.0) score += 1;
+  else if (holders.top1Pct <= 3.5) score += 1;
 
   // 2. Penalties for Snipers, Bundles & Insiders
   score -= early.snipersCount * 7;
@@ -1173,10 +1210,7 @@ async function scanGoldenCandidates() {
   isScanningDexScreener = true;
 
   try {
-    const candidateMints = await fetchLatestSolanaCandidateMints();
-    if (candidateMints.length === 0) return;
-
-    const pairsMap = await fetchDexScreenerPairsBatch(candidateMints);
+    const pairsMap = await discoverAndBatchSolanaPairs();
     if (pairsMap.size === 0) return;
 
     const now = Date.now();
@@ -1208,7 +1242,7 @@ async function scanGoldenCandidates() {
     }
 
     if (gate1Passed.length === 0) {
-      console.log(`🔎 Scanned ${pairsMap.size} Solana pairs on DexScreener: 0 passed Golden Filter (14-28m).`);
+      console.log(`🔎 Scanned ${pairsMap.size} Solana pairs (boosted + organic): 0 passed Golden Filter (14-28m).`);
       return;
     }
 
@@ -1228,7 +1262,7 @@ async function scanGoldenCandidates() {
         continue;
       }
 
-      // 2. Top 10 (<= 22%) & Top 1 Whale (<= 3.5%) check
+      // 2. Top 10 (<= 27%) & Top 1 Whale (<= 5%) check
       const holders = await analyzeTopHolders(candidate);
       if (!holders.passed) {
         console.log(`🚫 Gate 2 Holders rejected $${candidate.symbol} (${candidate.mint}): ${holders.reason}`);
@@ -1240,7 +1274,7 @@ async function scanGoldenCandidates() {
       const earliestCtx = await fetchEarliestTokenContext(candidate.mint, security.creatorFromRugCheck);
       if (isSleeping) break;
 
-      // 4. Dev holding (< 1%) & history check
+      // 4. Dev holding (<= 5%) & history check
       const dev = await analyzeDevWallet(candidate.mint, earliestCtx.dev, holders.totalSupply);
       if (!dev.passed) {
         console.log(`🚫 Gate 2 Dev rejected $${candidate.symbol} (${candidate.mint}): ${dev.reason}`);
@@ -1340,7 +1374,7 @@ function startSchedulers() {
     }, MULTIPLIER_CHECK_INTERVAL_MS);
   }, 45 * 1000);
 
-  console.log('⏱️ Schedulers started: Golden Filter (90s) & Multiplier Tracker (90s, staggered by 45s)');
+  console.log('⏱️ Schedulers started: Solana Alpha Scanner (90s) & Multiplier Tracker (90s, staggered by 45s)');
 }
 
 // ==========================================
@@ -1389,7 +1423,7 @@ try {
     res.end(
       JSON.stringify({
         status: 'ok',
-        scanner: 'Solana Golden Filter Alpha Scanner (14m-28m | >=150 buys | >$35K vol | >=$7K liq)',
+        scanner: 'Solana Smart Alpha Scanner (Boosted + Organic | 14m-28m | Top10 <=27% | Dev <=5%)',
         pollingIntervalSeconds: DISCOVERY_INTERVAL_MS / 1000,
         isSleeping,
         cooldownRemainingMinutes: getSleepRemainingMinutes(),
@@ -1413,7 +1447,7 @@ try {
 // ==========================================
 function startBot() {
   try {
-    console.log('🚀 Starting Solana Golden Filter Alpha Scanner (90s polling | 14-28m | >=150 buys | >$35K vol | >=$7K liq | Score >= 75)...');
+    console.log('🚀 Starting Solana Smart Alpha Scanner (90s polling | Boosted+Organic | Top10 <=27% | Dev <=5% | Score >=75 | 10m sleep)...');
     startMemoryCleanup();
     startSchedulers();
   } catch (err) {
